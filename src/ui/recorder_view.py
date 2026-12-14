@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 from datetime import datetime
-from PIL import Image
+from PIL import Image, ImageTk
 
 from ..utils.logger import get_logger
 from ..utils.config import DATA_DIR, TEMPLATES_DIR, get_config
@@ -391,6 +391,9 @@ class RecorderView(BaseView):
             border_color=COLORS["border"],
         )
         self._recordings_scroll.set_render_callback(self._render_recording_item)
+        self._recordings_scroll.enable_incremental_render(
+            row_key=lambda entry: "media" if isinstance(entry, TemplateMediaItem) else None
+        )
         self._recordings_scroll.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
         self.after(0, self._refresh_recordings_list_async)
@@ -431,26 +434,26 @@ class RecorderView(BaseView):
             if not directory.exists():
                 continue
             try:
-                files = list(directory.iterdir())
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        suffix = Path(entry.name).suffix.lower()
+                        if suffix not in media_exts:
+                            continue
+                        try:
+                            if not entry.is_file():
+                                continue
+                            stat = entry.stat()
+                            items.append(TemplateMediaItem(
+                                path=entry.path,
+                                name=entry.name,
+                                media_type="video" if suffix in {".mp4", ".avi", ".mov", ".mkv", ".webm"} else "image",
+                                size_bytes=stat.st_size,
+                                modified_at=datetime.fromtimestamp(stat.st_mtime),
+                            ))
+                        except OSError as exc:
+                            logger.warning(f"미디어 파일 정보 읽기 실패: {entry.path} ({exc})")
             except OSError as exc:
                 logger.warning(f"미디어 목록 로드 실패: {directory} ({exc})")
-                continue
-            for path in files:
-                if not path.is_file() or path.suffix.lower() not in media_exts:
-                    continue
-                try:
-                    stat = path.stat()
-                    modified_at = datetime.fromtimestamp(stat.st_mtime)
-                    media_type = "video" if path.suffix.lower() in {".mp4", ".avi", ".mov", ".mkv", ".webm"} else "image"
-                    items.append(TemplateMediaItem(
-                        path=str(path),
-                        name=path.name,
-                        media_type=media_type,
-                        size_bytes=int(stat.st_size),
-                        modified_at=modified_at,
-                    ))
-                except OSError as exc:
-                    logger.warning(f"미디어 파일 정보 읽기 실패: {path} ({exc})")
 
         items.sort(key=lambda item: (item.modified_at, item.name), reverse=True)
         return items
@@ -462,6 +465,7 @@ class RecorderView(BaseView):
         self._recording_items = list(recordings)
         self._media_thumbnail_refs.clear()
         if not self._recording_items:
+            self._recordings_scroll.set_items([])
             self._recordings_scroll.pack_forget()
             self._recordings_empty_label.pack(fill="both", expand=True, padx=10, pady=(0, 10))
             return
@@ -539,37 +543,30 @@ class RecorderView(BaseView):
         thumb_host = ctk.CTkFrame(content, width=58, height=58, fg_color="transparent")
         thumb_host.pack(side="left", padx=(0, 10))
         thumb_host.pack_propagate(False)
-        self._render_media_thumbnail(thumb_host, media)
+        thumb = tk.Label(
+            thumb_host, bg=COLORS["bg_elevated"], fg=COLORS["accent"],
+            cursor="hand2", font=(IOS_FONTS["family"], 16, "bold"), bd=0,
+        )
+        thumb.pack(fill="both", expand=True)
+        thumb.bind("<Button-1>", lambda event: self._open_media_editor(media.path))
 
         info = ctk.CTkFrame(content, fg_color="transparent")
         info.pack(side="left", fill="x", expand=True)
-
-        ctk.CTkLabel(
-            info,
-            text=media.name,
-            font=ctk.CTkFont(family=IOS_FONTS["family"], size=12, weight="bold"),
-            text_color=COLORS["text_primary"],
-            anchor="w",
-        ).pack(fill="x")
-
-        path = Path(media.path)
-        location = "templates" if path.parent.resolve() == TEMPLATES_DIR.resolve() else path.parent.name
-        detail = (
-            f"{media.modified_at.strftime('%Y-%m-%d %H:%M:%S')}  |  "
-            f"{self._format_file_size(media.size_bytes)}  |  {location}"
+        name_label = ctk.CTkLabel(
+            info, text="", font=ctk.CTkFont(family=IOS_FONTS["family"], size=12, weight="bold"),
+            text_color=COLORS["text_primary"], anchor="w",
         )
-        ctk.CTkLabel(
-            info,
-            text=detail,
-            font=ctk.CTkFont(family=IOS_FONTS["family"], size=10),
-            text_color=COLORS["text_muted"],
-            anchor="w",
-        ).pack(fill="x")
+        name_label.pack(fill="x")
+        detail_label = ctk.CTkLabel(
+            info, text="", font=ctk.CTkFont(family=IOS_FONTS["family"], size=10),
+            text_color=COLORS["text_muted"], anchor="w",
+        )
+        detail_label.pack(fill="x")
 
         self.create_button(
             content,
             text="편집",
-            command=lambda p=media.path: self._open_media_editor(p),
+            command=lambda: self._open_media_editor(media.path),
             style="secondary",
             width=50,
             height=28,
@@ -578,80 +575,69 @@ class RecorderView(BaseView):
         self.create_button(
             content,
             text="위치",
-            command=lambda p=media.path: self._open_media_location(p),
+            command=lambda: self._open_media_location(media.path),
             style="ghost",
             width=50,
             height=28,
         ).pack(side="right")
 
+        def bind_item(current):
+            nonlocal media
+            media = current
+            if name_label.cget("text") != media.name:
+                name_label.configure(text=media.name)
+            location = Path(media.path).parent.name
+            detail = (
+                f"{media.modified_at.strftime('%Y-%m-%d %H:%M:%S')}  |  "
+                f"{self._format_file_size(media.size_bytes)}  |  {location}"
+            )
+            if detail_label.cget("text") != detail:
+                detail_label.configure(text=detail)
+            self._render_media_thumbnail(thumb, media)
+
+        item.bind_item = bind_item
+        bind_item(media)
         return item
 
-    def _media_thumbnail_cache_key(self, media: TemplateMediaItem) -> str:
-        return f"{media.path}|58|{media.modified_at.timestamp():.6f}"
-
-    def _render_media_thumbnail(self, host, media: TemplateMediaItem) -> None:
-        cache_key = self._media_thumbnail_cache_key(media)
-        cached = self._media_thumbnail_cache.get(cache_key)
+    def _render_media_thumbnail(self, thumb, media: TemplateMediaItem) -> None:
+        key = (media.path, media.size_bytes, media.modified_at)
+        cached = self._media_thumbnail_cache.get(key)
+        if cached is not None and getattr(thumb, "media_key", None) == key and thumb.image is cached:
+            self._media_thumbnail_cache.move_to_end(key)
+            return
+        thumb.media_key = key
+        thumb.image = cached  # Keep the Tk image alive even after LRU eviction.
         if cached is not None:
-            self._media_thumbnail_cache.move_to_end(cache_key)
-            self._create_media_thumbnail_button(host, media, cached)
+            self._media_thumbnail_cache.move_to_end(key)
+            thumb.configure(image=cached, text="")
             return
 
-        icon = "🎬" if media.media_type == "video" else "🖼"
-        icon_color = COLORS["accent_text"] if media.media_type == "video" else COLORS["accent"]
-        ctk.CTkLabel(
-            host,
-            text=icon,
-            font=ctk.CTkFont(family=IOS_FONTS["family"], size=22, weight="bold"),
-            text_color=icon_color,
-        ).pack(fill="both", expand=True)
+        thumb.configure(image="", text="🎬" if media.media_type == "video" else "🖼")
         ui_post = resolve_widget_ui_post(self)
 
         def _load() -> None:
+            if thumb.media_key != key:
+                return
             decoded = self._decode_media_thumbnail(media)
             if decoded is None:
                 return
-            pil_image, new_w, new_h = decoded
 
             def _apply() -> None:
-                try:
-                    if not host.winfo_exists():
-                        return
-                    ctk_image = ctk.CTkImage(
-                        light_image=pil_image,
-                        dark_image=pil_image,
-                        size=(new_w, new_h),
-                    )
-                    self._media_thumbnail_cache.pop(cache_key, None)
-                    self._media_thumbnail_cache[cache_key] = ctk_image
-                    while len(self._media_thumbnail_cache) > 160:
-                        self._media_thumbnail_cache.popitem(last=False)
-                    for child in host.winfo_children():
-                        child.destroy()
-                    self._create_media_thumbnail_button(host, media, ctk_image)
-                except (tk.TclError, RuntimeError):
-                    pass
+                if thumb.media_key != key or not thumb.winfo_exists():
+                    return
+                thumbnail = ImageTk.PhotoImage(decoded[0], master=thumb)
+                self._media_thumbnail_refs.append(thumbnail)
+                self._media_thumbnail_cache[key] = thumbnail
+                self._media_thumbnail_cache.move_to_end(key)
+                while len(self._media_thumbnail_cache) > 160:
+                    self._media_thumbnail_cache.popitem(last=False)
+                thumb.image = thumbnail
+                thumb.configure(image=thumbnail, text="")
 
             ui_post(_apply)
 
         from .analyzer_view import submit_thumbnail_task
-
         submit_thumbnail_task(_load)
-
-    def _create_media_thumbnail_button(self, host, media: TemplateMediaItem, thumbnail) -> None:
-        thumb_btn = ctk.CTkButton(
-            host,
-            image=thumbnail,
-            text="",
-            width=58,
-            height=58,
-            fg_color="transparent",
-            hover_color=COLORS["bg_card_hover"],
-            corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda p=media.path: self._open_media_editor(p),
-        )
-        thumb_btn.pack(fill="both", expand=True)
-        self._media_thumbnail_refs.append(thumbnail)
 
     def _decode_media_thumbnail(self, media: TemplateMediaItem):
 

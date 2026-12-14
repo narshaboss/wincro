@@ -8,6 +8,7 @@ import customtkinter as ctk
 import tkinter as tk
 from tkinter import messagebox
 
+from .main_window import BaseView
 from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -16,11 +17,11 @@ logger = get_logger(__name__)
 from .theme import COLORS, IOS_FONTS, IOS_METRICS
 
 
-class GuideView(ctk.CTkFrame):
+class GuideView(BaseView):
     """가이드 뷰"""
 
     def __init__(self, parent, **kwargs):
-        super().__init__(parent, fg_color=COLORS["bg_content"], **kwargs)
+        super().__init__(parent, **kwargs)
         self._setup_ui()
 
     def _setup_ui(self):
@@ -43,7 +44,8 @@ class GuideView(ctk.CTkFrame):
         ).pack(anchor="w", pady=(0, 20))
 
         # 필수 프로그램 섹션
-        self._create_section(
+        self._queue_layout(
+            self._create_section,
             scroll_frame,
             "필수 프로그램",
             [
@@ -61,7 +63,8 @@ class GuideView(ctk.CTkFrame):
         )
 
         # 선택 프로그램 섹션
-        self._create_section(
+        self._queue_layout(
+            self._create_section,
             scroll_frame,
             "선택 프로그램 (아두이노 HID 사용 시)",
             [
@@ -79,7 +82,7 @@ class GuideView(ctk.CTkFrame):
         )
 
         # 사용법 섹션
-        self._create_usage_section(scroll_frame)
+        self._queue_layout(self._create_usage_section, scroll_frame)
 
     def _create_section(self, parent, title: str, items: list):
         """섹션 생성"""

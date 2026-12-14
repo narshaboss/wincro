@@ -4593,7 +4593,7 @@ class AnalyzerView(BaseView):
         )
 
         self._setup_ui()
-        self.after(0, self._deferred_load)  # UI ?? ? ??? ??
+        self._queue_layout(self.after, 0, self._deferred_load)
 
     def after(self, ms, func=None, *args):
         """AnalyzerView? worker-thread after() ??? ????? dispatcher? ????."""
@@ -4708,6 +4708,7 @@ class AnalyzerView(BaseView):
 
         self._plan_lock_cache = dict(lock_cache or {})
         if not plans:
+            self._plans_scroll.set_items([])
             self._plan_items = []
             self._plans_scroll.pack_forget()
             self._plans_empty_label.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -4739,22 +4740,22 @@ class AnalyzerView(BaseView):
         # 좌상단: 분석된 재생 목록
         plans_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
         plans_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 4))
-        self._setup_plans_card(plans_frame)
+        self._queue_layout(lambda: self._setup_plans_card(plans_frame))
 
         # 우상단: 녹화 목록
         recordings_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
         recordings_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=(0, 4))
-        self._setup_recordings_card(recordings_frame)
+        self._queue_layout(lambda: self._setup_recordings_card(recordings_frame))
 
         # 좌하단: 분석 실행
         analyze_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
         analyze_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 4), pady=(4, 0))
-        self._setup_analyze_card(analyze_frame)
+        self._queue_layout(lambda: self._setup_analyze_card(analyze_frame))
 
         # 우하단: 분석 결과
         result_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
         result_frame.grid(row=1, column=1, sticky="nsew", padx=(4, 0), pady=(4, 0))
-        self._setup_result_card(result_frame)
+        self._queue_layout(lambda: self._setup_result_card(result_frame))
 
     def _setup_analyze_card(self, parent):
         """분석 카드"""
@@ -4894,6 +4895,9 @@ class AnalyzerView(BaseView):
             fg_color=COLORS["bg_card"],
         )
         self._plans_scroll.set_render_callback(self._render_plan_item)
+        self._plans_scroll.enable_incremental_render(
+            row_key=lambda plan: self._plan_lock_cache.get(plan.plan_id, False)
+        )
         self._plans_scroll.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
     def _load_plans(self):
@@ -4955,10 +4959,10 @@ class AnalyzerView(BaseView):
         name_label.pack(side="left", fill="x", expand=True)
 
         # 동작 수
-        all_rules = plan.initial_rules + plan.monitoring_rules
+        rule_count = len(plan.initial_rules) + len(plan.monitoring_rules)
         count_label = ctk.CTkLabel(
             content,
-            text=f"{len(all_rules)}개 동작",
+            text=f"{rule_count}개 동작",
             font=ctk.CTkFont(size=10),
             text_color=COLORS["text_muted"],
         )
@@ -4968,7 +4972,7 @@ class AnalyzerView(BaseView):
         ctk.CTkButton(
             content,
             text="삭제",
-            command=lambda p=plan: self._delete_plan(p),
+            command=lambda: self._delete_plan(plan),
             width=40,
             height=20,
             fg_color=COLORS["error"],
@@ -4982,7 +4986,7 @@ class AnalyzerView(BaseView):
         ctk.CTkButton(
             content,
             text="수정",
-            command=lambda p=plan: self._edit_plan(p),
+            command=lambda: self._edit_plan(plan),
             width=40,
             height=20,
             fg_color=COLORS["accent_blue"],
@@ -4991,6 +4995,18 @@ class AnalyzerView(BaseView):
             font=ctk.CTkFont(size=11),
             corner_radius=IOS_METRICS["pill_radius"],
         ).pack(side="right", padx=(0, 3))
+
+        def bind_item(current):
+            nonlocal plan
+            plan = current
+            name = truncate_ui_text(plan.name, 38)
+            count = f"{len(plan.initial_rules) + len(plan.monitoring_rules)}개 동작"
+            if name_label.cget("text") != name:
+                name_label.configure(text=name)
+            if count_label.cget("text") != count:
+                count_label.configure(text=count)
+
+        item_wrapper.bind_item = bind_item
         return item_wrapper
 
     def _edit_plan(self, plan: AutomationPlan):
@@ -5081,6 +5097,7 @@ class AnalyzerView(BaseView):
             fg_color=COLORS["bg_card"],
         )
         self._recordings_scroll.set_render_callback(self._render_recording_item)
+        self._recordings_scroll.enable_incremental_render()
         self._recordings_scroll.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
     def _load_recordings(self):

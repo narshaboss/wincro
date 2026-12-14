@@ -64,8 +64,38 @@ class SettingsView(BaseView):
         self._github_repo_var = ctk.StringVar(value=getattr(config.update, "github_repo", ""))
         self._auto_update_var = ctk.BooleanVar(value=bool(getattr(config.update, "auto_check", False)))
 
+        from ..app import get_thread_pool
+
+        # Read the picker catalogue in parallel with widget construction.
+        self._auto_run_plan_list = []
+        self._catalogue = get_thread_pool().submit(self._load_plan_list)
         self._setup_ui()
-        self.after(0, self._load_settings)  # UI 렌더 후 설정 로드
+        self._queue_layout(self._finish_layout)
+
+    def _finish_layout(self):
+        self._load_settings()
+        self._apply_catalogue()
+        self.after(500, self._scan_com_ports)
+        self.after(1500, self._auto_connect_arduino)
+
+    def _apply_catalogue(self):
+        if self._stop_flag.is_set():
+            return
+        if not self._catalogue.done():
+            self.after(40, self._apply_catalogue)
+            return
+        try:
+            self._auto_run_plan_list = self._catalogue.result()
+        except Exception:
+            logger.exception("자동실행 목록을 읽지 못했습니다.")
+        names = [entry["name"] for entry in self._auto_run_plan_list] or ["(플랜 없음)"]
+        self._names_by_file = {}
+        for entry in self._auto_run_plan_list:
+            self._names_by_file.setdefault(Path(entry["path"]).name, entry["name"])
+        self._seq_plan_add_dropdown.configure(values=names)
+        self._seq_plan_add_var.set(names[0])
+        self._seq_render_entries()
+
 
     def cleanup(self) -> None:
         """리소스 정리 - 백그라운드 스레드 중지 (논블로킹)"""
@@ -119,12 +149,12 @@ class SettingsView(BaseView):
         # 업데이트 설정
         update_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
         update_frame.grid(row=2, column=0, sticky="ew", padx=0, pady=(0, 6))
-        self._setup_update_settings(update_frame)
+        self._queue_layout(lambda: self._setup_update_settings(update_frame))
 
         # 저장 버튼
         save_frame = ctk.CTkFrame(main_frame, fg_color="transparent")
         save_frame.grid(row=3, column=0, sticky="nsew", padx=0, pady=(4, 0))
-        self._setup_save_button(save_frame)
+        self._queue_layout(self._setup_save_button, save_frame)
 
     def _setup_general_settings(self, parent) -> None:
         """일반 설정 섹션"""
@@ -140,6 +170,15 @@ class SettingsView(BaseView):
         )
         scroll_frame.pack(fill="both", expand=True, padx=5, pady=5)
 
+        self._queue_layout(self._identity_options, scroll_frame)
+        self._queue_layout(self._window_options, scroll_frame)
+        self._queue_layout(self._shutdown_options, scroll_frame)
+        self._queue_layout(lambda: self._setup_discord_notification_settings(scroll_frame))
+        self._queue_layout(self._admin_options, scroll_frame)
+        self._queue_layout(self._arduino_options, scroll_frame)
+        self._queue_layout(self._port_options, scroll_frame)
+
+    def _identity_options(self, scroll_frame):
         # 프로그램 이름 섹션
         name_label = ctk.CTkLabel(
             scroll_frame,
@@ -205,6 +244,7 @@ class SettingsView(BaseView):
             text_color=COLORS["text_muted"],
         ).pack(side="left")
 
+    def _window_options(self, scroll_frame):
         # 창 모드 섹션
         mode_label = ctk.CTkLabel(
             scroll_frame,
@@ -272,6 +312,7 @@ class SettingsView(BaseView):
         # 구분선
         ctk.CTkFrame(scroll_frame, fg_color=COLORS["border"], height=1).pack(fill="x", padx=10, pady=5)
 
+    def _shutdown_options(self, scroll_frame):
         # PC 자동종료 예약
         shutdown_card = ctk.CTkFrame(
             scroll_frame,
@@ -303,9 +344,9 @@ class SettingsView(BaseView):
         self._shutdown_enabled_var = ctk.BooleanVar()
         self._create_checkbox_with_help(
             shutdown_card,
-            "매일 지정 시간에 이 PC 강제종료 예약",
+            "매일 PC 자동종료 · 1분 전 Edge 창 닫기",
             self._shutdown_enabled_var,
-            help_text="Windows 작업 스케줄러에 WinCroDailyShutdown 작업을 등록합니다. 기본값은 ON입니다.",
+            help_text="윈크로를 꺼도 작동합니다. OFF로 저장하면 두 예약 모두 해제됩니다.",
         )
 
         shutdown_time_row = ctk.CTkFrame(shutdown_card, fg_color="transparent")
@@ -341,8 +382,7 @@ class SettingsView(BaseView):
             font=ctk.CTkFont(size=12),
         ).pack(side="left")
 
-        self._setup_discord_notification_settings(scroll_frame)
-
+    def _admin_options(self, scroll_frame):
         admin_label = ctk.CTkLabel(
             scroll_frame,
             text="관리자 권한",
@@ -397,6 +437,7 @@ class SettingsView(BaseView):
         # 구분선
         ctk.CTkFrame(scroll_frame, fg_color=COLORS["border"], height=1).pack(fill="x", padx=10, pady=5)
 
+    def _arduino_options(self, scroll_frame):
         # 아두이노 설정 레이블
         arduino_label = ctk.CTkLabel(
             scroll_frame,
@@ -433,6 +474,7 @@ class SettingsView(BaseView):
             help_text="클릭/키/스크롤은 소프트웨어 fallback 없이 Arduino HID를 우선 사용합니다. 마우스 이동은 현재 소프트웨어 이동을 유지합니다"
         )
 
+    def _port_options(self, scroll_frame):
         # COM 포트 설정 그리드
         arduino_grid = ctk.CTkFrame(scroll_frame, fg_color="transparent")
         arduino_grid.pack(fill="x", padx=10, pady=(0, 5))
@@ -571,12 +613,6 @@ class SettingsView(BaseView):
 
         # 아두이노 연결 객체
         self._arduino_serial = None
-
-        # 초기 포트 스캔
-        self.after(500, self._scan_com_ports)
-
-        # 시작 시 자동 연결 시도
-        self.after(1500, self._auto_connect_arduino)
 
     def _setup_discord_notification_settings(self, parent) -> None:
         """디스코드 웹훅 알림 설정."""
@@ -826,6 +862,11 @@ class SettingsView(BaseView):
         )
         scroll_frame.pack(fill="both", expand=True, padx=5, pady=5)
 
+        self._queue_layout(self._playback_options, scroll_frame)
+        self._queue_layout(self._startup_options, scroll_frame)
+        self._queue_layout(self._group_options, scroll_frame)
+
+    def _playback_options(self, scroll_frame):
         # 설정 그리드
         grid_frame = ctk.CTkFrame(scroll_frame, fg_color="transparent")
         grid_frame.pack(fill="x", padx=10, pady=(0, 10))
@@ -866,6 +907,7 @@ class SettingsView(BaseView):
             help_text="2번 누르면 즉시 중지"
         )
 
+    def _startup_options(self, scroll_frame):
         # PC별 호박 액션 옵션
         pumpkin_options = ctk.CTkFrame(
             scroll_frame,
@@ -999,9 +1041,7 @@ class SettingsView(BaseView):
         # 구분선
         ctk.CTkFrame(scroll_frame, fg_color=COLORS["border"], height=1).pack(fill="x", padx=10, pady=10)
 
-        # 플랜 목록 로드
-        self._auto_run_plan_list = self._load_plan_list()
-
+    def _group_options(self, scroll_frame):
         # 자동실행 그룹 설정
         seq_label = ctk.CTkLabel(
             scroll_frame,
@@ -1156,7 +1196,7 @@ class SettingsView(BaseView):
         seq_add_frame = ctk.CTkFrame(entry_panel, fg_color="transparent")
         seq_add_frame.pack(fill="x", padx=10, pady=(0, 6))
 
-        seq_plan_names = [p["name"] for p in self._auto_run_plan_list] if self._auto_run_plan_list else ["(플랜 없음)"]
+        seq_plan_names = ["목록 불러오는 중…"]
         self._seq_plan_add_var = ctk.StringVar(value=seq_plan_names[0] if seq_plan_names else "")
         self._seq_plan_add_dropdown = ctk.CTkComboBox(
             seq_add_frame,
@@ -1274,6 +1314,10 @@ class SettingsView(BaseView):
         self._seq_listbox.bind("<<ListboxSelect>>", self._seq_on_select)
 
     def _seq_plan_name(self, plan_path: str) -> str:
+        lookup = getattr(self, "_names_by_file", None)
+        if lookup is not None:
+            path = Path(plan_path)
+            return lookup.get(path.name, path.stem)
         plan_name = Path(plan_path).stem
         for plan in getattr(self, "_auto_run_plan_list", []) or []:
             candidate = plan.get("path", "")
@@ -1379,10 +1423,13 @@ class SettingsView(BaseView):
         if hasattr(self, "_seq_group_repeat_var"):
             self._seq_group_repeat_var.set(str(group_repeat))
         entries = group.get("entries", []) or []
+        rows = []
         for index, entry in enumerate(entries, start=1):
             plan_path = entry.get("plan_path", "")
             repeat = normalize_repeat_count(entry.get("repeat_count", 1))
-            self._seq_listbox.insert(tk.END, f"{index:02d}. {truncate_ui_text(self._seq_plan_name(plan_path), 34)}  ({repeat}회)")
+            rows.append(f"{index:02d}. {truncate_ui_text(self._seq_plan_name(plan_path), 34)}  ({repeat}회)")
+        if rows:
+            self._seq_listbox.insert(tk.END, *rows)
 
         if entries:
             if select_index is None:
@@ -2967,7 +3014,7 @@ del "%~f0"
         # 저장
         if save_config(config, baseline=baseline):
             logger.info("설정 저장 완료")
-            self._sync_shutdown_schedule_from_settings()
+            schedule_ok = self._sync_shutdown_schedule_from_settings()
             if new_auto_start != old_auto_start or old_app_name != config.ui.app_name:
                 self._update_auto_start_registry(
                     new_auto_start,
@@ -2976,6 +3023,8 @@ del "%~f0"
             top = self.winfo_toplevel()
             if hasattr(top, "update_title"):
                 top.update_title()
+            if schedule_ok is False:
+                return False
             self._show_message(MESSAGES["success"], SETTINGS["changes_saved"])
             return True
         else:
@@ -2987,20 +3036,34 @@ del "%~f0"
         """PC 자동종료 작업 등록 상태를 설정 화면에 표시한다."""
         if not hasattr(self, "_shutdown_status_label"):
             return
-        try:
-            from ..utils.shutdown_scheduler import get_shutdown_task_status
+        from ..app import get_thread_pool
+        from ..utils.shutdown_scheduler import get_shutdown_task_status
 
-            result = get_shutdown_task_status()
-            color = COLORS["success"] if result.ok else COLORS["warning"]
-            if result.status in ("미등록", "미지원"):
-                color = COLORS["text_muted"]
-            self._shutdown_status_label.configure(text=result.status, text_color=color)
-        except Exception as e:
-            self._shutdown_status_label.configure(text="상태 오류", text_color=COLORS["error"])
-            logger.warning(f"[PC자동종료] 상태 확인 실패: {e}")
+        request = get_thread_pool().submit(get_shutdown_task_status)
+        self._shutdown_query = request
 
-    def _sync_shutdown_schedule_from_settings(self) -> None:
+        def apply_status():
+            if self._stop_flag.is_set() or self._shutdown_query is not request:
+                return
+            if not request.done():
+                self.after(60, apply_status)
+                return
+            try:
+                result = request.result()
+                color = COLORS["success"] if result.ok else COLORS["warning"]
+                if result.status in ("미등록", "미지원"):
+                    color = COLORS["text_muted"]
+                self._shutdown_status_label.configure(text=result.status, text_color=color)
+            except Exception as exc:
+                self._shutdown_status_label.configure(text="상태 오류", text_color=COLORS["error"])
+                logger.warning(f"[PC자동종료] 상태 확인 실패: {exc}")
+
+        self.after(30, apply_status)
+
+    def _sync_shutdown_schedule_from_settings(self) -> bool:
         """저장된 환경설정을 Windows 작업 스케줄러에 즉시 반영한다."""
+        # A pending read must not overwrite the newer sync result.
+        self._shutdown_query = None
         try:
             from ..utils.shutdown_scheduler import sync_shutdown_task_from_config
 
@@ -3012,12 +3075,20 @@ del "%~f0"
                 self._shutdown_status_label.configure(text=result.status, text_color=color)
             if result.ok:
                 logger.info(f"[PC자동종료] 설정 반영 완료: {result.status} {result.detail}")
-            else:
-                logger.warning(f"[PC자동종료] 설정 반영 실패: {result.status} {result.detail}")
+                return True
+            logger.warning(f"[PC자동종료] 설정 반영 실패: {result.status} {result.detail}")
+            detail = f"{result.status} {result.detail}".strip()
         except Exception as e:
             if hasattr(self, "_shutdown_status_label"):
                 self._shutdown_status_label.configure(text="등록 오류", text_color=COLORS["error"])
             logger.error(f"[PC자동종료] 설정 반영 예외: {e}", exc_info=True)
+            detail = str(e)
+        self._show_message(
+            MESSAGES["error"],
+            f"설정은 저장됐지만 Windows 예약을 확인해야 합니다.\n{detail}\n"
+            "이전 예약이 남아 있을 수 있습니다. 작업 스케줄러를 확인해 주세요.",
+        )
+        return False
 
     def _adjust_login_action_repeat_count(self, delta: int) -> None:
         """로그인 횟수 스테퍼를 1-1000 범위에서 조정한다."""

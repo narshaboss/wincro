@@ -20,6 +20,12 @@ def main() -> int:
     Returns:
         int: 종료 코드
     """
+    # The scheduled helper must never start the GUI, request elevation,
+    # install hooks or run normal startup synchronization.
+    if sys.argv[1:2] == ["--close-edge-before-shutdown"]:
+        from src.utils.edge_shutdown import close_edge_before_shutdown
+        return close_edge_before_shutdown()
+
     try:
         # 로깅 초기화 (가장 먼저)
         from src.utils.logger import get_logger, set_log_level

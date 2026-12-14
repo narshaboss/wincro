@@ -624,6 +624,26 @@ def _action_number_label_style(
     )
 
 
+def _compact_row_key(item):
+    """Only exchange plain leaf rows with identical controls and chip styles."""
+    model = item.get("rule") or item.get("action")
+    if model is None or model.children or model.action_type in ("game_mode", WINDOW_CONTROL_ACTION_TYPE):
+        return None
+    return (
+        item["depth"], model.action_type, bool(getattr(model, "target_image", None)),
+        bool(getattr(model, "enabled", True)), bool(getattr(model, "is_monitoring_mode", False)),
+        bool(getattr(model, "skip_on_not_found", False)), bool(getattr(model, "trigger_image", None)),
+    )
+
+
+def _compact_timing(model):
+    return (
+        model.wait_after, getattr(model, "wait_random", False), getattr(model, "typing_random", False),
+        getattr(model, "repeat_count", 1), getattr(model, "repeat_from_auto_list_quantity", False),
+        getattr(model, "click_until_image_disappears", False), bool(getattr(model, "target_images", None)),
+    )
+
+
 def _configure_action_number_label(label, index_text, depth, *, action_color=None, enabled=True, compact=True, font_factory=None) -> None:
     config, font_args = _action_number_label_style(
         index_text,
@@ -2035,6 +2055,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             corner_radius=IOS_METRICS["card_radius_compact"],
         )
         self._scrollable.pack(fill="both", expand=True)
+        self._scrollable.enable_incremental_render(row_key=self._rule_row_key)
         self._scrollable.set_render_callback(self._render_rule_item)
         self._scrollable.set_destroy_callback(self._on_rule_item_destroy)
         self._scrollable.set_update_callback(self._on_rule_item_update)
@@ -2174,6 +2195,15 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
         getattr(self, "_rule_widgets", {}).pop(rule_id, None)
         self._scrollable.refresh_item(index)
         return True
+
+    def _rule_row_key(self, item):
+        rule = item["rule"]
+        if (self._drag_data.get("rule") is rule
+                or getattr(self._selected_rule, "rule_id", None) == rule.rule_id):
+            return None
+        if rule.rule_id in (self._running_rule_id, getattr(self, "_active_partial_rule_id", None)):
+            return None
+        return _compact_row_key(item)
 
     def _render_rule_item(self, parent, item_data: dict, index: int):
         """
@@ -2513,15 +2543,15 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             "wrapper": item_wrapper,
         }
 
-        def start_drag(event, r=rule, w=row):
-            self._select_rule(r)
-            self._on_drag_start(event, r, w)
+        def start_drag(event):
+            self._select_rule(rule)
+            self._on_drag_start(event, rule, row)
 
         def bind_row(widget):
             widget.bind("<Button-1>", start_drag)
             widget.bind("<B1-Motion>", self._on_drag_motion)
             widget.bind("<ButtonRelease-1>", self._on_drag_release)
-            widget.bind("<Button-3>", lambda e, r=rule, d=depth: self._show_rule_context_menu(e, r, d))
+            widget.bind("<Button-3>", lambda e: self._show_rule_context_menu(e, rule, depth))
 
         bind_row(row)
 
@@ -2614,7 +2644,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["hover_blue"],
             corner_radius=IOS_METRICS["control_radius_small"],
             text_color=COLORS["text_primary"],
-            command=lambda r=rule: self._move_rule_up(r),
+            command=lambda: self._move_rule_up(rule),
         ).pack(side="top", padx=2, pady=(2, 0))
         ctk.CTkButton(
             move_frame,
@@ -2626,7 +2656,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["hover_blue"],
             corner_radius=IOS_METRICS["control_radius_small"],
             text_color=COLORS["text_primary"],
-            command=lambda r=rule: self._move_rule_down(r),
+            command=lambda: self._move_rule_down(rule),
         ).pack(side="top", padx=2, pady=(0, 2))
 
         ctk.CTkButton(
@@ -2638,7 +2668,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["danger_hover"],
             text_color=COLORS["text_on_accent"],
             corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda r=rule: self._delete_rule(r),
+            command=lambda: self._delete_rule(rule),
         ).pack(side="right", padx=3, pady=8)
 
         run_btn = ctk.CTkButton(
@@ -2650,7 +2680,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["confidence_amber_hover"] if is_enabled else COLORS["bg_card_hover"],
             text_color=COLORS["text_on_accent"] if is_enabled else COLORS["text_muted"],
             corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda r=rule: self._test_run_rule(r),
+            command=lambda: self._test_run_rule(rule),
             state="normal" if is_enabled else "disabled",
         )
         run_btn.pack(side="right", padx=3, pady=8)
@@ -2678,7 +2708,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
                 hover_color=COLORS["confidence_amber_hover"],
                 text_color=COLORS["text_on_accent"],
                 corner_radius=IOS_METRICS["control_radius_small"],
-                command=lambda r=rule: self._edit_random_key_action(r),
+                command=lambda: self._edit_random_key_action(rule),
             ).pack(side="right", padx=3, pady=8)
         elif rule.action_type == WINDOW_CONTROL_ACTION_TYPE:
             self._add_window_control_settings_button(control_frame, rule, compact=True)
@@ -2692,7 +2722,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
                 hover_color=COLORS["hover_blue"],
                 text_color=COLORS["text_on_accent"],
                 corner_radius=IOS_METRICS["control_radius_small"],
-                command=lambda r=rule: self._edit_auto_list_action(r),
+                command=lambda: self._edit_auto_list_action(rule),
             ).pack(side="right", padx=3, pady=8)
         elif rule.action_type == "auto_list_value_input":
             ctk.CTkButton(
@@ -2704,7 +2734,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
                 hover_color=COLORS["green_hover"],
                 text_color=COLORS["text_on_accent"],
                 corner_radius=IOS_METRICS["control_radius_small"],
-                command=lambda r=rule: self._edit_auto_list_value_input_action(r),
+                command=lambda: self._edit_auto_list_value_input_action(rule),
             ).pack(side="right", padx=3, pady=8)
         elif rule.action_type == ACTION_CALL_ACTION_TYPE:
             ctk.CTkButton(
@@ -2716,7 +2746,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
                 hover_color=COLORS["confidence_amber_hover"],
                 text_color=COLORS["text_primary"],
                 corner_radius=IOS_METRICS["control_radius_small"],
-                command=lambda r=rule: self._edit_action_call_action(r),
+                command=lambda: self._edit_action_call_action(rule),
             ).pack(side="right", padx=3, pady=8)
 
         is_monitoring = getattr(rule, "is_monitoring_mode", False)
@@ -2730,7 +2760,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["green_hover"] if is_monitoring else COLORS["bg_card_hover"],
             text_color=COLORS["text_on_accent"] if is_monitoring else COLORS["text_primary"],
             corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda r=rule: self._edit_monitoring_mode(r),
+            command=lambda: self._edit_monitoring_mode(rule),
             state="disabled" if rule.action_type == WINDOW_CONTROL_ACTION_TYPE else "normal",
         ).pack(side="right", padx=3, pady=8)
 
@@ -2745,7 +2775,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["green_hover"] if has_trigger else COLORS["bg_card_hover"],
             text_color=COLORS["text_on_accent"] if has_trigger else COLORS["text_primary"],
             corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda r=rule: self._edit_trigger_image(r),
+            command=lambda: self._edit_trigger_image(rule),
             state="disabled" if rule.action_type == WINDOW_CONTROL_ACTION_TYPE else "normal",
         )
         trigger_btn.pack(side="right", padx=3, pady=8)
@@ -2762,7 +2792,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["green_hover"] if is_skip else COLORS["bg_card_hover"],
             text_color=COLORS["text_on_accent"] if is_skip else COLORS["text_primary"],
             corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda r=rule: self._toggle_skip_mode(r),
+            command=lambda: self._toggle_skip_mode(rule),
         )
         skip_btn.pack(side="right", padx=3, pady=8)
         self._rule_widgets[rule.rule_id]["skip_btn"] = skip_btn
@@ -2790,7 +2820,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
                 from_auto_list_quantity,
             ),
             corner_radius=IOS_METRICS["pill_radius"],
-            command=lambda r=rule: self._edit_repeat_count(r),
+            command=lambda: self._edit_repeat_count(rule),
         )
         repeat_btn.pack(side="right", padx=3, pady=8)
         self._rule_widgets[rule.rule_id]["repeat_btn"] = repeat_btn
@@ -2807,10 +2837,33 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             font=self._font(12, "bold"),
             **_ios_delay_button_style(has_random),
             corner_radius=IOS_METRICS["pill_radius"],
-            command=lambda r=rule: self._edit_wait_time(r),
+            command=lambda: self._edit_wait_time(rule),
         )
         delay_btn.pack(side="right", padx=3, pady=8)
         self._rule_widgets[rule.rule_id]["delay_btn"] = delay_btn
+
+        def bind_item(data):
+            nonlocal rule
+            previous = rule
+            current = data["rule"]
+            index = data["index_str"]
+            # All event handlers read the same cell. Do not transfer the
+            # registry entry until all fallible Tk work has completed.
+            labels, _ = _action_number_label_style(index, depth, compact=True)
+            number.configure(text=labels["text"])
+            name_label.configure(text=self._compact_rule_label_text(current))
+            if current.target_image:
+                for child in thumb.winfo_children():
+                    child.destroy()
+                self._display_thumbnail(thumb, current, size=ACTION_COMPACT_THUMB_IMAGE_SIZE)
+            widgets = self._rule_widgets.pop(previous.rule_id)
+            rule = current
+            widgets.update(rule=current, index_str=index)
+            self._rule_widgets[current.rule_id] = widgets
+            if _compact_timing(previous) != _compact_timing(current):
+                self._update_rule_buttons(current)
+
+        item_wrapper.bind_item = bind_item
         return item_wrapper
 
     def _create_action_item(self, parent, rule: AutomationRule, depth: int = 0, index_str: str = "1", use_pack: bool = True):
@@ -3517,7 +3570,7 @@ class PlanDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
 
                         def _apply():
                             try:
-                                if self._thumbnail_closed:
+                                if self._thumbnail_closed or not ph.winfo_exists():
                                     return
                                 ctk_img = ctk.CTkImage(light_image=pil_image, dark_image=pil_image, size=(new_w, new_h))
                                 set_cached_thumbnail(path, target_size, ctk_img)
@@ -28303,6 +28356,7 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             corner_radius=IOS_METRICS["card_radius_compact"],
         )
         self._scrollable.pack(fill="both", expand=True)
+        self._scrollable.enable_incremental_render(row_key=self._action_row_key)
         self._scrollable.set_render_callback(self._render_action_item)
         self._scrollable.set_destroy_callback(self._on_action_item_destroy)
         self._scrollable.set_update_callback(self._on_action_item_update)
@@ -28396,6 +28450,13 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             self._action_list_refresh_job = self.after(delay_ms, _run_refresh)
         except (tk.TclError, RuntimeError):
             self._action_list_refresh_job = None
+
+    def _action_row_key(self, item):
+        action = item["action"]
+        if (self._drag_data.get("action") is action
+                or getattr(self._selected_action, "action_id", None) == action.action_id):
+            return None
+        return _compact_row_key(item)
 
     def _render_action_item(self, parent, item_data: dict, index: int):
         action = item_data["action"]
@@ -28769,23 +28830,20 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             "wrapper": item_wrapper,
         }
 
-        def select_action(_event=None, a=action):
-            self._select_action(a)
-
-        def start_drag(event, a=action, w=row):
-            self._select_action(a)
-            self._on_drag_start(event, a, w)
+        def start_drag(event):
+            self._select_action(action)
+            self._on_drag_start(event, action, row)
 
         def bind_row(widget):
             widget.bind("<Button-1>", start_drag)
             widget.bind("<B1-Motion>", self._on_drag_motion)
             widget.bind("<ButtonRelease-1>", self._on_drag_release)
-            widget.bind("<Button-3>", lambda e, a=action, d=depth: self._show_action_context_menu(e, a, d))
+            widget.bind("<Button-3>", lambda e: self._show_action_context_menu(e, action, depth))
 
         row.bind("<Button-1>", start_drag)
         row.bind("<B1-Motion>", self._on_drag_motion)
         row.bind("<ButtonRelease-1>", self._on_drag_release)
-        row.bind("<Button-3>", lambda e, a=action, d=depth: self._show_action_context_menu(e, a, d))
+        row.bind("<Button-3>", lambda e: self._show_action_context_menu(e, action, depth))
 
         if has_children:
             toggle_btn = ctk.CTkButton(
@@ -28862,7 +28920,7 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["green_hover"] if is_skip_action else COLORS["bg_card_hover"],
             text_color=COLORS["text_on_accent"] if is_skip_action else COLORS["text_secondary"],
             corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda a=action: self._toggle_skip_mode_action(a),
+            command=lambda: self._toggle_skip_mode_action(action),
         )
         skip_btn_action.pack(side="right", padx=3, pady=8)
         self._action_widgets[action.action_id]["skip_btn"] = skip_btn_action
@@ -28887,7 +28945,7 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
                 from_auto_list_quantity,
             ),
             corner_radius=IOS_METRICS["pill_radius"],
-            command=lambda a=action: self._edit_repeat_count_action(a),
+            command=lambda: self._edit_repeat_count_action(action),
         )
         repeat_btn.pack(side="right", padx=3, pady=8)
 
@@ -28902,7 +28960,7 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             font=self._font(11, "bold"),
             **_ios_delay_button_style(has_random),
             corner_radius=IOS_METRICS["pill_radius"],
-            command=lambda a=action: self._edit_wait_time_action(a),
+            command=lambda: self._edit_wait_time_action(action),
         )
         delay_btn.pack(side="right", padx=3, pady=8)
 
@@ -28915,12 +28973,35 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
             hover_color=COLORS["danger_hover"],
             text_color=COLORS["text_on_accent"],
             corner_radius=IOS_METRICS["control_radius_small"],
-            command=lambda a=action: self._delete_action(a),
+            command=lambda: self._delete_action(action),
         ).pack(side="right", padx=3, pady=8)
 
         self._action_widgets[action.action_id]["repeat_btn"] = repeat_btn
         self._action_widgets[action.action_id]["delay_btn"] = delay_btn
         self._action_widgets[action.action_id]["name_label"] = name_label
+
+        def bind_item(data):
+            nonlocal action
+            previous = action
+            current = data["action"]
+            index = data["index_str"]
+            # All event handlers read the same cell. Do not transfer the
+            # registry entry until all fallible Tk work has completed.
+            labels, _ = _action_number_label_style(index, depth, compact=True)
+            number.configure(text=labels["text"])
+            name_label.configure(text=self._compact_action_label_text(current))
+            if current.target_image:
+                for child in thumb.winfo_children():
+                    child.destroy()
+                self._display_thumbnail(thumb, current, size=ACTION_COMPACT_THUMB_IMAGE_SIZE)
+            widgets = self._action_widgets.pop(previous.action_id)
+            action = current
+            widgets.update(action=current, index_str=index)
+            self._action_widgets[current.action_id] = widgets
+            if _compact_timing(previous) != _compact_timing(current):
+                self._update_action_buttons(current)
+
+        item_wrapper.bind_item = bind_item
         return item_wrapper
 
     def _create_action_item(self, parent, action: Action, depth: int = 0, index_str: str = "1", before_widget=None, use_pack: bool = True):
@@ -29493,7 +29574,7 @@ class SequenceDetailDialog(WindowControlEditorMixin, ctk.CTkToplevel):
 
                         def _apply():
                             try:
-                                if self._thumbnail_closed:
+                                if self._thumbnail_closed or not ph.winfo_exists():
                                     return
                                 ctk_img = ctk.CTkImage(light_image=pil_image, dark_image=pil_image, size=(new_w, new_h))
                                 set_cached_thumbnail(path, target_size, ctk_img)
@@ -31738,8 +31819,8 @@ class PlayerView(BaseView):
         self._font_cache = {}
 
         self._setup_ui()
-        self._setup_callbacks()
-        self.after(0, self._deferred_load)  # UI 렌더 후 데이터 로드
+        self._queue_layout(self._setup_callbacks)
+        self._queue_layout(self.after, 0, self._deferred_load)
 
     def after(self, ms, func=None, *args):
         """PlayerView의 worker-thread after() 호출을 메인스레드 dispatcher로 우회한다."""
@@ -31938,6 +32019,22 @@ class PlayerView(BaseView):
 
         self._sequence_frame.set_items(items, preserve_scroll=True)
 
+    def _sequence_row_key(self, item):
+        if item[0] == "plan":
+            return "plan", self._plan_lock_cache.get(item[1].plan_id, False)
+        if item[0] == "sequence":
+            return "sequence"
+        return None
+
+    def _sync_row_selection(self, frame, selected: bool) -> None:
+        color = COLORS["selection_green"] if selected else COLORS["bg_card"]
+        if frame.cget("fg_color") != color:
+            frame.configure(fg_color=color)
+        if selected:
+            self._selected_item_widget = frame
+        elif self._selected_item_widget is frame:
+            self._selected_item_widget = None
+
     def _render_sequence_list_item(self, parent, item_data, _index: int):
         """VirtualScrollFrame용 재생 목록 행 렌더러."""
         kind = item_data[0]
@@ -31988,22 +32085,22 @@ class PlayerView(BaseView):
         # 좌상단: 재생 선택
         select_frame = ctk.CTkFrame(grid_frame, fg_color="transparent")
         select_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 4))
-        self._setup_sequence_selection(select_frame)
+        self._queue_layout(self._setup_sequence_selection, select_frame)
 
         # 우상단: 실행 설정
         control_frame = ctk.CTkFrame(grid_frame, fg_color="transparent")
         control_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0), pady=(0, 4))
-        self._setup_control_panel(control_frame)
+        self._queue_layout(self._setup_control_panel, control_frame)
 
         # 좌하단: 실행 상태
         status_frame = ctk.CTkFrame(grid_frame, fg_color="transparent")
         status_frame.grid(row=1, column=0, sticky="nsew", padx=(0, 4), pady=(4, 0))
-        self._setup_status_panel(status_frame)
+        self._queue_layout(self._setup_status_panel, status_frame)
 
         # 우하단: 실행 컨트롤 버튼
         btn_frame = ctk.CTkFrame(grid_frame, fg_color="transparent")
         btn_frame.grid(row=1, column=1, sticky="nsew", padx=(4, 0), pady=(4, 0))
-        self._setup_action_buttons(btn_frame)
+        self._queue_layout(self._setup_action_buttons, btn_frame)
 
     def _setup_sequence_selection(self, parent) -> None:
         """재생 선택 패널 구성"""
@@ -32019,6 +32116,7 @@ class PlayerView(BaseView):
             fg_color=COLORS["bg_glass"],
         )
         self._sequence_frame.set_render_callback(self._render_sequence_list_item)
+        self._sequence_frame.enable_incremental_render(row_key=self._sequence_row_key)
         self._sequence_frame.pack(fill="both", expand=True, padx=15, pady=(0, 10))
 
         # 실행 버튼 프레임
@@ -32378,8 +32476,8 @@ class PlayerView(BaseView):
             self._selected_item_widget = item_frame
 
         # 클릭으로 선택 기능
-        def on_click(event, p=plan, w=item_frame):
-            self._select_plan_item(p, w)
+        def on_click(event):
+            self._select_plan_item(plan, item_frame)
 
         item_frame.bind("<Button-1>", on_click)
 
@@ -32429,6 +32527,20 @@ class PlayerView(BaseView):
         btn_row = ctk.CTkFrame(item_frame, fg_color="transparent", height=10)
         btn_row.pack(fill="x", padx=10, pady=(2, 8))
         btn_row.bind("<Button-1>", on_click)
+
+        def bind_item(data):
+            nonlocal plan
+            plan = data[1]
+            name = truncate_ui_text(plan.name, 38)
+            info = f"{len(plan.initial_rules) + len(plan.monitoring_rules)}개 동작"
+            if name_label.cget("text") != name:
+                name_label.configure(text=name)
+            if rule_label.cget("text") != info:
+                rule_label.configure(text=info)
+            selected = self._selected_plan is not None and self._selected_plan.plan_id == plan.plan_id
+            self._sync_row_selection(item_frame, selected)
+
+        item_wrapper.bind_item = bind_item
         return item_wrapper
 
     def _rename_plan(self, plan: AutomationPlan) -> None:
@@ -32525,8 +32637,8 @@ class PlayerView(BaseView):
             self._selected_item_widget = item_frame
 
         # 클릭으로 선택 기능
-        def on_click(event, s=sequence, w=item_frame):
-            self._select_sequence_item(s, w)
+        def on_click(event):
+            self._select_sequence_item(sequence, item_frame)
 
         item_frame.bind("<Button-1>", on_click)
 
@@ -32549,13 +32661,15 @@ class PlayerView(BaseView):
         name_label.bind("<Button-1>", on_click)
 
         # 액션 수
-        info_text = f"{len(sequence.actions)}개 동작"
-        if sequence.run_count > 0:
-            info_text += f" | 성공률 {sequence.success_rate:.0f}%"
+        def summary():
+            text = f"{len(sequence.actions)}개 동작"
+            if sequence.run_count > 0:
+                text += f" | 성공률 {sequence.success_rate:.0f}%"
+            return text
 
         info_label = ctk.CTkLabel(
             top_row,
-            text=info_text,
+            text=summary(),
             font=self._font(11),
             text_color=COLORS["text_muted"],
             cursor="hand2",
@@ -32572,7 +32686,7 @@ class PlayerView(BaseView):
         ctk.CTkButton(
             btn_row,
             text="삭제",
-            command=lambda s=sequence: self._delete_sequence(s),
+            command=lambda: self._delete_sequence(sequence),
             width=40,
             height=20,
             fg_color=COLORS["error"],
@@ -32581,6 +32695,20 @@ class PlayerView(BaseView):
             font=self._font(11),
             corner_radius=999,
         ).pack(side="right")
+
+        def bind_item(data):
+            nonlocal sequence
+            sequence = data[1]
+            name = truncate_ui_text(sequence.name, 38)
+            info = summary()
+            if name_label.cget("text") != name:
+                name_label.configure(text=name)
+            if info_label.cget("text") != info:
+                info_label.configure(text=info)
+            selected = self._selected_sequence is not None and self._selected_sequence.id == sequence.id
+            self._sync_row_selection(item_frame, selected)
+
+        item_wrapper.bind_item = bind_item
         return item_wrapper
 
     def _delete_sequence(self, sequence: Sequence) -> None:

@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Optional, Callable, Dict
 from collections import deque
 from threading import Lock
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -143,6 +144,11 @@ from .theme import COLORS, IOS_FONTS, IOS_METRICS
 
 def _apply_ctk_theme() -> None:
     """Apply the packaged CTk theme without making startup depend on one data file."""
+    # Windows' font-based renderer builds and positions a canvas item for
+    # every corner. CTk's polygon backend draws the same controls in one pass.
+    engine = getattr(ctk, "DrawEngine", None)
+    if getattr(engine, "preferred_drawing_method", None) == "font_shapes":
+        engine.preferred_drawing_method = "polygon_shapes"
     ctk.set_appearance_mode("dark")
     try:
         if WHITE_GOLD_CTK_THEME.exists():
@@ -183,6 +189,7 @@ class LogPanel(ctk.CTkFrame):
         self._log_buffer: deque = deque(maxlen=500)
         self._auto_scroll = True
         self._expanded = False  # 기본: 축소 상태
+        self._last_count = 0
         self._lock = Lock()
         self._ui_dispatcher = UiCallbackDispatcher(self, tick_ms=25, max_callbacks_per_tick=48)
         self._log_pump = BufferedRecordPump(
@@ -331,7 +338,7 @@ class LogPanel(ctk.CTkFrame):
     def _add_log_message(self, message: str, level: str):
         with self._lock:
             self._log_buffer.append((message, level))
-        self._log_pump.push((message, level))
+            self._log_pump.push((message, level))
 
     def _parse_ansi(self, message: str):
         """ANSI 코드를 파싱하여 (텍스트, 태그) 리스트 반환"""
@@ -376,53 +383,59 @@ class LogPanel(ctk.CTkFrame):
     def _update_display(self, message: str, level: str):
         self._flush_log_records([(message, level)])
 
-    def _matches_filter(self, level: str) -> bool:
-        current_filter = self._filter_var.get() or ""
-        values = list(self._filter_combo.cget("values") or [])
-        if not values:
-            return True
-        if current_filter == values[0]:
-            return True
-        if len(values) > 1 and current_filter == values[1]:
-            return level == "INFO"
-        if len(values) > 2 and current_filter == values[2]:
-            return level == "WARNING"
-        if len(values) > 3 and current_filter == values[3]:
-            return level == "ERROR"
-        return True
+    def _selected_level(self):
+        return {"정보": "INFO", "경고": "WARNING", "오류": "ERROR"}.get(self._filter_var.get())
+
+    def _update_count(self, count):
+        if self._last_count != count:
+            self._count_label.configure(text=f"{count}개")
+            self._last_count = count
+
+    def _insert_records(self, records, selected):
+        # Tk Text accepts multiple (text, tags) pairs in a single insert.
+        parts = []
+        for message, level in records:
+            if selected and selected != level:
+                continue
+            if "\x1b" not in message:
+                parts.extend((message + "\n", (level,)))
+            else:
+                for text, tag in self._parse_ansi(message):
+                    parts.extend((text, (tag or level,)))
+                parts.extend(("\n", ()))
+        if parts:
+            self._log_text.insert("end", *parts)
+        return bool(parts)
 
     def _flush_log_records(self, records):
         if not records:
             return
-
         try:
             if not self.winfo_exists():
                 return
+            selected = self._selected_level()
+            if not self._expanded:
+                # The bounded record buffer is authoritative while collapsed.
+                # Don't parse, lay out or scroll an invisible Text widget.
+                with self._lock:
+                    count = len(self._log_buffer) if not selected else sum(
+                        level == selected for _, level in self._log_buffer
+                    )
+                self._update_count(count)
+                return
+
             self._log_text.configure(state="normal")
-
-            inserted = False
-            for message, level in records:
-                if not self._matches_filter(level):
-                    continue
-                inserted = True
-                parsed = self._parse_ansi(message)
-                for text, tag in parsed:
-                    if tag:
-                        self._log_text.insert("end", text, tag)
-                    else:
-                        self._log_text.insert("end", text, level)
-                self._log_text.insert("end", "\n")
-
-            line_count = self._get_line_count()
-            if inserted and line_count > 500:
-                self._log_text.delete("1.0", "100.0")
-                line_count = self._get_line_count()
-
-            if inserted and self._auto_scroll:
-                self._log_text.see("end")
-            self._log_text.configure(state="disabled")
-
-            self._count_label.configure(text=f"{line_count}개")
+            try:
+                if not self._insert_records(records, selected):
+                    return
+                count = self._get_line_count()
+                if count > 500:
+                    self._log_text.delete("1.0", f"{count - 499}.0")
+                if self._auto_scroll:
+                    self._log_text.see("end")
+            finally:
+                self._log_text.configure(state="disabled")
+            self._update_count(min(count, 500))
         except tk.TclError:
             pass
 
@@ -460,40 +473,29 @@ class LogPanel(ctk.CTkFrame):
     def _clear_logs(self):
         with self._lock:
             self._log_buffer.clear()
-        self._log_pump.clear()
+            self._log_pump.clear()
         self._log_text.configure(state="normal")
         self._log_text.delete("1.0", "end")
         self._log_text.configure(state="disabled")
-        self._count_label.configure(text="0개")
+        self._update_count(0)
 
     def _refresh_display(self):
-        self._log_pump.clear()
-        self._log_text.configure(state="normal")
-        self._log_text.delete("1.0", "end")
-        current_filter = self._filter_var.get()
-        # 한글 필터 매핑
-        filter_map = {"전체": "ALL", "정보": "INFO", "경고": "WARNING", "오류": "ERROR"}
-        mapped_filter = filter_map.get(current_filter, current_filter)
-
         with self._lock:
-            for message, level in self._log_buffer:
-                if mapped_filter == "ALL" or level == mapped_filter:
-                    # ANSI 코드 파싱 및 색상 적용
-                    parsed = self._parse_ansi(message)
-                    for text, tag in parsed:
-                        if tag:
-                            self._log_text.insert("end", text, tag)
-                        else:
-                            self._log_text.insert("end", text, level)
-                    self._log_text.insert("end", "\n")
-
-        # 로그 개수 업데이트 (안전한 라인 수 계산)
-        line_count = self._get_line_count()
-        self._count_label.configure(text=f"{line_count}개")
-
-        if self._auto_scroll:
-            self._log_text.see("end")
-        self._log_text.configure(state="disabled")
+            self._log_pump.clear()
+            records = tuple(self._log_buffer)
+        selected = self._selected_level()
+        if not self._expanded:
+            self._update_count(sum(not selected or level == selected for _, level in records))
+            return
+        self._log_text.configure(state="normal")
+        try:
+            self._log_text.delete("1.0", "end")
+            self._insert_records(records, selected)
+            self._update_count(self._get_line_count())
+            if self._auto_scroll:
+                self._log_text.see("end")
+        finally:
+            self._log_text.configure(state="disabled")
 
     def _get_line_count(self) -> int:
         """텍스트 위젯의 라인 수를 안전하게 반환"""
@@ -501,7 +503,7 @@ class LogPanel(ctk.CTkFrame):
             index_str = self._log_text.index("end-1c")
             parts = index_str.split(".")
             if parts and parts[0].isdigit():
-                return int(parts[0])
+                return max(0, int(parts[0]) - 1)
             return 0
         except (tk.TclError, ValueError, IndexError):
             return 0
@@ -606,9 +608,12 @@ class MainWindow(ctk.CTk):
         self._nav_buttons: Dict[str, SidebarButton] = {}
         self._view_titles: Dict[str, str] = {}
         self._pending_view_id: Optional[str] = None
+        self._building_views = {}
         self._view_switch_token = 0
         self._view_switch_after_id = None
         self._dirty_views = set()
+        self._active_nav_id = None
+        self._loading_visible = False
 
         # 전역 F8 캡쳐 기능
         self._keyboard_listener: Optional[keyboard.Listener] = None
@@ -760,6 +765,7 @@ class MainWindow(ctk.CTk):
         self._top_area.pack(fill="both", expand=True)
 
         self._setup_content_area()
+        self.bind("<FocusIn>", self._guard_page_focus, add="+")
 
         # 하단 로그 패널
         self._setup_log_panel()
@@ -1753,29 +1759,42 @@ class MainWindow(ctk.CTk):
         """플레이 모드에서 PC 자동종료 설정을 즉시 저장하고 예약 작업을 동기화한다."""
         enabled = bool(self._mini_auto_shutdown_var.get())
         previous = bool(getattr(self._config.system, "shutdown_enabled", True))
+        saved = False
         try:
             self._config.system.shutdown_enabled = enabled
             if not save_config():
                 raise RuntimeError("config save returned False")
+            saved = True
 
-            from ..utils.shutdown_scheduler import sync_shutdown_task_from_config
+            from ..utils.shutdown_scheduler import edge_close_time, sync_shutdown_task_from_config
 
             result = sync_shutdown_task_from_config(self._config.system)
             if not result.ok:
                 raise RuntimeError(f"{result.status} {result.detail}".strip())
 
             self._update_mini_auto_shutdown_label()
-            self._mini_status.configure(text=f"자동종료 {'ON' if enabled else 'OFF'} 적용됨")
+            if enabled:
+                at = self._config.system.shutdown_time
+                message = f"자동종료 ON · Edge {edge_close_time(at)} / PC {at}"
+            else:
+                message = "자동종료 OFF · Edge와 PC 예약 해제"
+            self._mini_status.configure(text=message)
             logger.info(
                 f"[미니플레이어] 자동종료 설정 변경: enabled={enabled} "
                 f"status={result.status} detail={result.detail}"
             )
         except Exception as e:
-            self._config.system.shutdown_enabled = previous
-            save_config()
-            self._mini_auto_shutdown_var.set(previous)
-            self._update_mini_auto_shutdown_label()
-            self._mini_status.configure(text="⚠ 자동종료 예약 실패")
+            if not saved:
+                self._config.system.shutdown_enabled = previous
+                self._mini_auto_shutdown_var.set(previous)
+                self._update_mini_auto_shutdown_label()
+                self._mini_status.configure(text="⚠ 자동종료 설정 저장 실패")
+            else:
+                # Keep the saved intent for startup reconciliation. In particular,
+                # never re-enable a saved OFF after a partial removal.
+                self._mini_auto_shutdown_label.configure(text="예약 확인 필요", text_color=COLORS["warning"])
+                self._mini_auto_shutdown_indicator.configure(fg_color=COLORS["warning"])
+                self._mini_status.configure(text=f"⚠ Windows 예약 확인 필요 · {e}")
             logger.error(f"[미니플레이어] 자동종료 설정 저장/예약 실패: {e}")
 
     def _mini_group_label(self, group: dict) -> str:
@@ -1989,8 +2008,12 @@ class MainWindow(ctk.CTk):
                 # 로그 UI 일괄 업데이트
                 if batch:
                     self._mini_log_text.configure(state="normal")
+                    # One Tcl command per batch, including the colour tags.
+                    text = getattr(self._mini_log_text, "_textbox", self._mini_log_text)
+                    parts = []
                     for msg, level, tag in batch:
-                        self._mini_log_text.insert("end", f"{msg}\n", tag)
+                        parts.extend((msg + "\n", (tag,)))
+                    text.insert("end", *parts)
 
                     # 최대 100줄 유지 - 초과분 한번에 삭제
                     line_count = int(self._mini_log_text.index('end-1c').split('.')[0])
@@ -3871,6 +3894,7 @@ class MainWindow(ctk.CTk):
             self._content_area,
             fg_color=COLORS["bg_content"],
         )
+        self._view_container.defer_page_layout = True
         self._view_container.pack(
             fill="both",
             expand=True,
@@ -3896,7 +3920,7 @@ class MainWindow(ctk.CTk):
         self._loading_title.pack(pady=(0, 10))
         self._loading_desc = ctk.CTkLabel(
             self._loading_content,
-            text="UI를 빠르게 전환하고 있습니다",
+            text="준비하는 동안 다른 탭을 이용할 수 있습니다.",
             font=ctk.CTkFont(family=IOS_FONTS["family"], size=13),
             text_color=COLORS["text_secondary"],
         )
@@ -4401,33 +4425,43 @@ class MainWindow(ctk.CTk):
 
         self.after(2000, remove_notification)
 
+    def _guard_page_focus(self, event):
+        """Don't let keyboard traversal put the caret on a covered page."""
+        target = str(event.widget)
+        if not target.startswith(str(self._view_container) + "."):
+            return
+        for key, page in self._views.items():
+            if key != self._current_view and target.startswith(str(page) + "."):
+                active = self._views.get(self._current_view)
+                if active is not None:
+                    active.focus_set()
+                return
+
     def _switch_view(self, view_id: str):
-        """뷰 전환 (지연 생성 포함)"""
-        previous_view = self._current_view
-        if view_id == previous_view and self._pending_view_id is None:
-            self._set_nav_button_state(view_id)
+        """Coalesce clicks before touching Tk. Keep the last valid target."""
+        if view_id not in self._views and view_id not in self._view_factories:
+            return
+        if view_id == (self._pending_view_id or self._current_view):
             return
 
         self._pending_view_id = view_id
         self._view_switch_token += 1
         token = self._view_switch_token
-        self._set_nav_button_state(view_id)
 
-        # 뷰가 아직 생성 안 됐으면 팩토리로 지연 생성
-        if view_id not in self._views and view_id in self._view_factories:
+        def show_target():
+            if token != self._view_switch_token:
+                return
+            self._set_nav_button_state(view_id)
+            if view_id in self._views:
+                self._show_ready_view(token, view_id)
+                return
             self._show_loading_view(view_id)
+            # Let the selected tab and loading indicator paint before building.
             self._schedule_latest_view_switch(
-                lambda tok=token, target=view_id, previous=previous_view: self._materialize_view(tok, target, previous)
+                lambda: self._materialize_view(token, view_id, self._current_view)
             )
-            return
 
-        if view_id not in self._views:
-            self._pending_view_id = None
-            return
-
-        self._schedule_latest_view_switch(
-            lambda tok=token, target=view_id: self._show_ready_view(tok, target)
-        )
+        self._schedule_latest_view_switch(show_target)
 
     def _schedule_latest_view_switch(self, callback: Callable[[], None]) -> None:
         """Keep only the latest pending Tk idle callback for tab switching."""
@@ -4449,54 +4483,70 @@ class MainWindow(ctk.CTk):
             self._view_switch_after_id = None
 
     def _set_nav_button_state(self, active_view_id: Optional[str]):
-        for btn_id, btn in self._nav_buttons.items():
-            if btn_id == active_view_id:
-                btn.configure(fg_color=COLORS["accent"], text_color=COLORS["text_on_accent"])
-            else:
-                btn.configure(fg_color="transparent", text_color=COLORS["text_secondary"])
+        if self._active_nav_id == active_view_id:
+            return
+        old = self._nav_buttons.get(self._active_nav_id)
+        if old is not None:
+            old.configure(fg_color="transparent", text_color=COLORS["text_secondary"])
+        new = self._nav_buttons.get(active_view_id)
+        if new is not None:
+            new.configure(fg_color=COLORS["accent"], text_color=COLORS["text_on_accent"])
+        self._active_nav_id = active_view_id
 
     def _hide_loading_view(self):
-        try:
+        if self._loading_visible:
+            self._loading_visible = False
             self._loading_bar.stop()
-        except (tk.TclError, RuntimeError, ValueError):
-            pass
-        try:
-            if self._loading_view.winfo_manager():
-                self._loading_view.pack_forget()
-        except tk.TclError:
-            pass
+            self._loading_view.place_forget()
 
     def _show_loading_view(self, view_id: str):
         title = self._view_titles.get(view_id, view_id)
         self._loading_title.configure(text=f"{title} 준비 중...")
-        self._loading_desc.configure(text="클릭은 즉시 반영하고, 무거운 UI만 안전하게 이어서 불러오는 중입니다")
-        if self._current_view and self._current_view in self._views:
-            try:
-                self._views[self._current_view].pack_forget()
-            except tk.TclError:
-                pass
-        self._hide_loading_view()
-        self._loading_view.pack(fill="both", expand=True)
-        self._loading_bar.start()
+        if not self._loading_visible:
+            self._loading_view.place(relwidth=1, relheight=1)
+            self._loading_visible = True
+            self._loading_bar.start()
+        self._loading_view.lift()
 
     def _materialize_view(self, token: int, view_id: str, previous_view: Optional[str]):
-        if token != self._view_switch_token or not self.winfo_exists():
+        if token != self._view_switch_token or self._resources_cleaned or not self.winfo_exists():
             return
+        self._view_switch_after_id = None
 
         try:
-            view = self._view_factories[view_id]()
-            self._views[view_id] = view
+            view = self._building_views.get(view_id)
+            if view is None:
+                view = self._view_factories[view_id]()
+                self._building_views[view_id] = view
+            # Keep construction on the Tk thread. Pause unfinished pages on
+            # navigation and resume the same instance when requested again.
+            jobs = getattr(view, "_layout_jobs", None)
+            deadline = time.perf_counter() + 0.008
+            while jobs and token == self._view_switch_token:
+                jobs.popleft()()
+                if time.perf_counter() >= deadline:
+                    break
+            if token != self._view_switch_token:
+                return
+            if jobs:
+                self._view_switch_after_id = self.after(
+                    1, self._materialize_view, token, view_id, previous_view
+                )
+                return
+            self._views[view_id] = self._building_views.pop(view_id)
         except Exception as e:
-            logger.error(f"뷰 생성 실패 ({view_id}): {e}")
-            self._hide_loading_view()
-            self._pending_view_id = None
-            if previous_view and previous_view in self._views:
-                self._set_nav_button_state(previous_view)
+            logger.exception(f"뷰 생성 실패 ({view_id}): {e}")
+            failed = self._building_views.pop(view_id, None)
+            if failed is not None:
                 try:
-                    self._views[previous_view].pack(fill="both", expand=True)
-                except tk.TclError:
-                    pass
-                self._current_view = previous_view
+                    failed.cleanup()
+                    failed.destroy()
+                except Exception:
+                    logger.exception("미완성 화면 정리 실패")
+            if token == self._view_switch_token:
+                self._hide_loading_view()
+                self._pending_view_id = None
+                self._set_nav_button_state(previous_view)
             return
 
         self._show_ready_view(token, view_id)
@@ -4505,21 +4555,23 @@ class MainWindow(ctk.CTk):
         if token != self._view_switch_token or not self.winfo_exists():
             return
 
-        self._hide_loading_view()
-        if self._current_view and self._current_view in self._views and self._current_view != view_id:
-            try:
-                self._views[self._current_view].pack_forget()
-            except tk.TclError:
-                pass
-        try:
-            self._views[view_id].pack(fill="both", expand=True)
-        except tk.TclError:
-            return
+        # Keep initialized pages mapped. Remapping hundreds of descendant
+        # windows on every tab press is much more expensive than raising one.
+        view = self._views[view_id]
+        previous = self._views.get(self._current_view)
+        if previous is not None and previous is not view:
+            focus = self.tk.call("focus")
+            if str(focus).startswith(str(previous) + "."):
+                self.focus_set()
+        if not view.winfo_manager():
+            view.place(relwidth=1, relheight=1)
+        view.lift()
         self._current_view = view_id
         self._pending_view_id = None
+        self._hide_loading_view()
         if view_id in self._dirty_views:
             self._dirty_views.discard(view_id)
-            self.after_idle(lambda target=view_id: self._refresh_view_if_needed(target))
+            self.after_idle(lambda target=view_id: self._refresh_visible_view(target))
 
     def register_view(self, view_id: str, view: ctk.CTkFrame):
         """뷰 등록 (즉시 생성된 뷰)"""
@@ -4578,6 +4630,12 @@ class MainWindow(ctk.CTk):
                 self._refresh_view_if_needed(view_id)
             else:
                 self._dirty_views.add(view_id)
+
+    def _refresh_visible_view(self, view_id: str):
+        if view_id == (self._pending_view_id or self._current_view):
+            self._refresh_view_if_needed(view_id)
+        else:
+            self._dirty_views.add(view_id)
 
     def _refresh_view_if_needed(self, view_id: Optional[str]):
         if not view_id:
@@ -4668,7 +4726,9 @@ class MainWindow(ctk.CTk):
             except Exception as exc:
                 logger.debug(f"로그 패널 정리 오류: {exc}")
 
-        for view_id, view in list(getattr(self, "_views", {}).items()):
+        pages = dict(getattr(self, "_views", {}))
+        pages.update(vars(self).get("_building_views", {}))
+        for view_id, view in pages.items():
             cleanup = getattr(view, "cleanup", None)
             if not callable(cleanup):
                 continue
@@ -4772,6 +4832,14 @@ class BaseView(ctk.CTkFrame):
     def __init__(self, parent, **kwargs):
         super().__init__(parent, fg_color=COLORS["bg_content"], **kwargs)
         self._config = get_config()
+        self._layout_jobs = deque()
+
+    def _queue_layout(self, build, *args):
+        """Defer a section only in the editor's interruptible tab host."""
+        if getattr(self.master, "defer_page_layout", False):
+            self._layout_jobs.append(partial(build, *args))
+        else:
+            build(*args)
 
     def create_card(self, parent, title: str = None, **kwargs) -> ctk.CTkFrame:
         """카드 컴포넌트 생성"""
